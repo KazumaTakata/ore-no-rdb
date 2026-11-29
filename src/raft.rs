@@ -8,6 +8,7 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::{sync::Mutex, time::sleep};
+use tonic::transport::Server;
 
 use crate::cluster::raft::{raft_client::RaftClient, AppendEntriesRequest, RequestVoteRequest};
 
@@ -29,6 +30,7 @@ struct LogEntry {
 pub struct ConsensusModule {
     id: i32,
     peer_ids: Vec<i32>,
+    server: Server,
     pub current_term: u32,
     pub voted_for: Option<i32>,
     log: Vec<LogEntry>,
@@ -36,11 +38,16 @@ pub struct ConsensusModule {
     pub election_reset_event: DateTime<Utc>,
 }
 
-fn new_consensus_module(id: i32, peer_ids: Vec<i32>) -> Arc<Mutex<ConsensusModule>> {
+fn new_consensus_module(
+    id: i32,
+    peer_ids: Vec<i32>,
+    server: Server,
+) -> Arc<Mutex<ConsensusModule>> {
     let consensus_module = Arc::new(Mutex::new(ConsensusModule {
         id: id,
         peer_ids: peer_ids,
         current_term: 0,
+        server: server,
         voted_for: None,
         log: vec![],
         election_reset_event: Utc::now(),
@@ -74,16 +81,26 @@ pub async fn become_follower(consensus_module: Arc<Mutex<ConsensusModule>>, term
 }
 
 async fn start_leader(consensus_module: Arc<Mutex<ConsensusModule>>) {
-    let consensus_module_clone = consensus_module.clone();
-    let mut consensus_module = consensus_module.lock().await;
+    let mut consensus_module_locked = consensus_module.lock().await;
 
-    consensus_module.state = ConsensusModuleState::Leader;
+    consensus_module_locked.state = ConsensusModuleState::Leader;
 
-    tokio::spawn(async move { loop {} });
+    let consensus_module_cloned = consensus_module.clone();
+
+    tokio::spawn(async move {
+        loop {
+            leader_send_heatbeats(consensus_module_cloned.clone());
+
+            let consensus_module_locked = consensus_module_cloned.lock().await;
+            if consensus_module_locked.state != ConsensusModuleState::Leader {
+                return;
+            }
+        }
+    });
 }
 
 async fn leader_send_heatbeats(consensus_module: Arc<Mutex<ConsensusModule>>) {
-    let mut consensus_module_value = consensus_module.lock().await;
+    let consensus_module_value = consensus_module.lock().await;
 
     if consensus_module_value.state != ConsensusModuleState::Leader {
         return;
@@ -98,8 +115,18 @@ async fn leader_send_heatbeats(consensus_module: Arc<Mutex<ConsensusModule>>) {
             term: saved_current_term,
         };
 
+        let peer_id = *peer_id;
+
         tokio::spawn(async move {
-            let mut client = RaftClient::connect("http://[::1]:50051").await.unwrap();
+            let mut consensus_module_value_2 = consensus_module_clone.lock().await;
+
+            let client = consensus_module_value_2.peers.client(peer_id);
+
+            let mut client = if let Some(client) = client {
+                client
+            } else {
+                return;
+            };
 
             let request = tonic::Request::new(args);
 
@@ -108,7 +135,7 @@ async fn leader_send_heatbeats(consensus_module: Arc<Mutex<ConsensusModule>>) {
             let term = response.into_inner().term;
 
             if term > saved_current_term {
-                become_follower(consensus_module_clone, term);
+                become_follower(consensus_module_clone.clone(), term);
                 return;
             }
         });
@@ -123,21 +150,22 @@ async fn run_election_timer(consensus_module: Arc<Mutex<ConsensusModule>>) {
     };
     loop {
         sleep(Duration::from_millis(100)).await;
-        let mut consensus_module = consensus_module.lock().await;
+        let consensus_module_locked = consensus_module.lock().await;
 
-        if consensus_module.state != ConsensusModuleState::Candidate
-            && consensus_module.state != ConsensusModuleState::Follower
+        if consensus_module_locked.state != ConsensusModuleState::Candidate
+            && consensus_module_locked.state != ConsensusModuleState::Follower
         {
             return;
         }
 
-        if term_started != consensus_module.current_term {
+        if term_started != consensus_module_locked.current_term {
             return;
         }
-        let elapsed = Utc::now() - consensus_module.election_reset_event;
+        let elapsed = Utc::now() - consensus_module_locked.election_reset_event;
 
         if elapsed >= timeout_duration {
-            start_election(consensus_module);
+            start_election(consensus_module.clone());
+            return;
         }
     }
 }

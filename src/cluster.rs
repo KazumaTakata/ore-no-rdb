@@ -1,13 +1,22 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
-use tokio::sync::Mutex;
-use tonic::{transport::Server, Request, Response, Status};
+use tokio::sync::{watch::Receiver, Mutex};
+use tonic::{
+    transport::{Channel, Endpoint, Server},
+    Request, Response, Status,
+};
 
 use crate::{
     cluster::raft::{
+        raft_client::RaftClient,
         raft_server::{Raft, RaftServer},
-        RequestVoteReply, RequestVoteRequest,
+        AppendEntriesReply, AppendEntriesRequest, RequestVoteReply, RequestVoteRequest,
     },
     raft::{become_follower, ConsensusModule, ConsensusModuleState},
 };
@@ -18,7 +27,13 @@ pub mod raft {
 #[derive(Debug)]
 pub struct RaftService {
     consensus_module: Arc<Mutex<ConsensusModule>>,
+    clients: HashMap<NodeId, RaftClient<Channel>>,
+    server_id: NodeId,
+    peer_ids: Vec<NodeId>,
+    ready: Receiver<bool>,
 }
+
+type NodeId = i32;
 
 #[tonic::async_trait]
 impl Raft for RaftService {
@@ -28,28 +43,124 @@ impl Raft for RaftService {
     ) -> Result<Response<RequestVoteReply>, Status> {
         println!("Got a request: {:?}", request);
 
-        let consensus_module = self.consensus_module.lock().await;
+        let mut consensus_module = self.consensus_module.lock().await;
 
         if consensus_module.state == ConsensusModuleState::Dead {
             return Err(Status::new(tonic::Code::FailedPrecondition, "".to_string()));
         }
 
-        let term = request.into_inner().term;
-        let candidate_id = request.into_inner().candidate_id;
+        let RequestVoteRequest {
+            term: request_term,
+            candidate_id: request_candidate_id,
+        } = request.into_inner();
 
-        if request.into_inner().term > consensus_module.current_term {
-            become_follower(self.consensus_module.clone(), term);
+        if request_term > consensus_module.current_term {
+            become_follower(self.consensus_module.clone(), request_term);
         }
 
-        if consensus_module.current_term == term
+        if consensus_module.current_term == request_term
             && (consensus_module.voted_for == None
-                || consensus_module.voted_for == Some(candidate_id))
+                || consensus_module.voted_for == Some(request_candidate_id))
         {
-            consensus_module.voted_for = Some(candidate_id);
+            consensus_module.voted_for = Some(request_candidate_id);
             consensus_module.election_reset_event = Utc::now();
+
+            return Ok(Response::new(RequestVoteReply {
+                vote_granted: true,
+                term: consensus_module.current_term,
+            }));
+        } else {
+            return Ok(Response::new(RequestVoteReply {
+                vote_granted: false,
+                term: consensus_module.current_term,
+            }));
+        }
+    }
+
+    async fn append_entries(
+        &self,
+        request: Request<AppendEntriesRequest>,
+    ) -> Result<Response<AppendEntriesReply>, Status> {
+        let mut consensus_module = self.consensus_module.lock().await;
+
+        if consensus_module.state == ConsensusModuleState::Dead {
+            return Err(Status::new(tonic::Code::FailedPrecondition, "".to_string()));
         }
 
-        return Ok(RequestVoteReply {});
+        let AppendEntriesRequest {
+            term: request_term,
+            leader_id: request_leader_id,
+        } = request.into_inner();
+
+        if request_term > consensus_module.current_term {
+            become_follower(self.consensus_module.clone(), request_term);
+        }
+
+        if request_term == consensus_module.current_term {
+            if consensus_module.state != ConsensusModuleState::Follower {
+                become_follower(self.consensus_module.clone(), request_term);
+            }
+
+            consensus_module.election_reset_event = Utc::now();
+
+            return Ok(Response::new(AppendEntriesReply {
+                success: true,
+                term: consensus_module.current_term,
+            }));
+        }
+
+        return Ok(Response::new(AppendEntriesReply {
+            success: false,
+            term: consensus_module.current_term,
+        }));
+    }
+}
+
+impl RaftService {
+    pub fn new(
+        server_id: NodeId,
+        peer_ids: Vec<NodeId>,
+        ready: Receiver<bool>,
+        consensus_module: Arc<Mutex<ConsensusModule>>,
+    ) -> Self {
+        let clients = HashMap::new();
+
+        Self {
+            clients,
+            server_id,
+            peer_ids,
+            ready,
+            consensus_module,
+        }
+    }
+
+    pub fn client(&self, id: NodeId) -> Option<RaftClient<Channel>> {
+        self.clients.get(&id).cloned() // clone は安い（同じ接続を共有）
+    }
+
+    pub fn connect_to_peer(
+        &mut self,
+        peer_id: NodeId,
+        address: Ipv4Addr,
+    ) -> Result<(), tonic::transport::Error> {
+        if self.client(peer_id).is_none() {
+            let channel = Endpoint::from_shared(address.to_string())?
+                .connect_timeout(Duration::from_millis(500))
+                .timeout(Duration::from_millis(1000)) // 選挙タイムアウトなどに合わせて調整
+                .http2_keep_alive_interval(Duration::from_secs(10))
+                .keep_alive_timeout(Duration::from_secs(5))
+                .keep_alive_while_idle(true)
+                .connect_lazy(); // ★起動時に相手が落ちていても失敗しない
+            self.clients.insert(peer_id, RaftClient::new(channel));
+        }
+
+        return Ok(());
+    }
+
+    pub fn disconnect_peer(&mut self, peer_id: NodeId) {
+        if self.client(peer_id).is_some() {
+            self.clients.remove(&peer_id);
+        }
     }
 }
 
@@ -82,4 +193,38 @@ pub async fn handle_cluster_test_clinet() -> Result<(), Box<dyn std::error::Erro
     //
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::remove_file,
+        path::Path,
+        sync::Condvar,
+        thread::{self, sleep},
+        time::Duration,
+    };
+
+    use tokio::sync::watch;
+
+    use crate::storage::{file_manager, log_manager_v2::LogManagerV2};
+
+    use super::*;
+
+    fn new_harness(number_of_server: u16) {
+        let mut servers: Vec<MyRaftServer> = vec![];
+
+        let (tx, rx) = watch::channel(false);
+
+        for i in 0..number_of_server {
+            let mut peer_ids: Vec<NodeId> = vec![];
+            for peer_id in 0..number_of_server {
+                if i != peer_id {
+                    peer_ids.push(peer_id as i32);
+                }
+            }
+            let server = MyRaftServer::new(i as i32, peer_ids, rx.clone());
+            servers.push(server);
+        }
+    }
 }
