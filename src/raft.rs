@@ -7,8 +7,10 @@ use std::{
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::{sync::Mutex, time::sleep};
-use tonic::transport::Server;
+use tokio::{
+    sync::{watch::Receiver, Mutex},
+    time::sleep,
+};
 
 use crate::cluster::raft::{raft_client::RaftClient, AppendEntriesRequest, RequestVoteRequest};
 
@@ -30,7 +32,6 @@ struct LogEntry {
 pub struct ConsensusModule {
     id: i32,
     peer_ids: Vec<i32>,
-    server: Server,
     pub current_term: u32,
     pub voted_for: Option<i32>,
     log: Vec<LogEntry>,
@@ -38,34 +39,37 @@ pub struct ConsensusModule {
     pub election_reset_event: DateTime<Utc>,
 }
 
-fn new_consensus_module(
-    id: i32,
-    peer_ids: Vec<i32>,
-    server: Server,
-) -> Arc<Mutex<ConsensusModule>> {
-    let consensus_module = Arc::new(Mutex::new(ConsensusModule {
-        id: id,
-        peer_ids: peer_ids,
-        current_term: 0,
-        server: server,
-        voted_for: None,
-        log: vec![],
-        election_reset_event: Utc::now(),
-        state: ConsensusModuleState::Follower,
-    }));
+impl ConsensusModule {
+    pub fn new(
+        id: i32,
+        peer_ids: Vec<i32>,
+        mut ready: Receiver<bool>,
+    ) -> Arc<Mutex<ConsensusModule>> {
+        let consensus_module = Arc::new(Mutex::new(ConsensusModule {
+            id: id,
+            peer_ids: peer_ids,
+            current_term: 0,
+            voted_for: None,
+            log: vec![],
+            election_reset_event: Utc::now(),
+            state: ConsensusModuleState::Follower,
+        }));
 
-    let consensus_module_clone = Arc::clone(&consensus_module);
+        let consensus_module_clone = Arc::clone(&consensus_module);
 
-    tokio::spawn(async move {
-        {
-            let mut consensus_module = consensus_module_clone.lock().await;
-            consensus_module.election_reset_event = Utc::now();
-        }
+        tokio::spawn(async move {
+            ready.changed().await;
 
-        run_election_timer(consensus_module_clone)
-    });
+            {
+                let mut consensus_module = consensus_module_clone.lock().await;
+                consensus_module.election_reset_event = Utc::now();
+            }
 
-    return consensus_module;
+            run_election_timer(consensus_module_clone)
+        });
+
+        return consensus_module;
+    }
 }
 
 pub async fn become_follower(consensus_module: Arc<Mutex<ConsensusModule>>, term: u32) {

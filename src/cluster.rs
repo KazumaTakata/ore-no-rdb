@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -27,10 +27,11 @@ pub mod raft {
 #[derive(Debug)]
 pub struct RaftService {
     consensus_module: Arc<Mutex<ConsensusModule>>,
+}
+
+pub struct RaftPeers {
     clients: HashMap<NodeId, RaftClient<Channel>>,
-    server_id: NodeId,
     peer_ids: Vec<NodeId>,
-    ready: Receiver<bool>,
 }
 
 type NodeId = i32;
@@ -116,24 +117,7 @@ impl Raft for RaftService {
     }
 }
 
-impl RaftService {
-    pub fn new(
-        server_id: NodeId,
-        peer_ids: Vec<NodeId>,
-        ready: Receiver<bool>,
-        consensus_module: Arc<Mutex<ConsensusModule>>,
-    ) -> Self {
-        let clients = HashMap::new();
-
-        Self {
-            clients,
-            server_id,
-            peer_ids,
-            ready,
-            consensus_module,
-        }
-    }
-
+impl RaftPeers {
     pub fn client(&self, id: NodeId) -> Option<RaftClient<Channel>> {
         self.clients.get(&id).cloned() // clone は安い（同じ接続を共有）
     }
@@ -141,10 +125,11 @@ impl RaftService {
     pub fn connect_to_peer(
         &mut self,
         peer_id: NodeId,
-        address: Ipv4Addr,
+        address: SocketAddr,
     ) -> Result<(), tonic::transport::Error> {
         if self.client(peer_id).is_none() {
-            let channel = Endpoint::from_shared(address.to_string())?
+            let uri = format!("http://{}", address);
+            let channel = Endpoint::from_shared(uri)?
                 .connect_timeout(Duration::from_millis(500))
                 .timeout(Duration::from_millis(1000)) // 選挙タイムアウトなどに合わせて調整
                 .http2_keep_alive_interval(Duration::from_secs(10))
@@ -163,20 +148,20 @@ impl RaftService {
         }
     }
 }
-
-#[tokio::main]
-pub async fn handle_cluster() -> Result<(), Box<dyn std::error::Error>> {
-    let addr = "[::1]:50051".parse()?;
-
-    let raft_service = RaftService {};
-
-    Server::builder()
-        .add_service(RaftServer::new(raft_service))
-        .serve(addr)
-        .await?;
-
-    Ok(())
-}
+//
+// #[tokio::main]
+// pub async fn handle_cluster() -> Result<(), Box<dyn std::error::Error>> {
+//     let addr = "[::1]:50051".parse()?;
+//
+//     let raft_service = RaftService {};
+//
+//     Server::builder()
+//         .add_service(RaftServer::new(raft_service))
+//         .serve(addr)
+//         .await?;
+//
+//     Ok(())
+// }
 
 #[tokio::main]
 pub async fn handle_cluster_test_clinet() -> Result<(), Box<dyn std::error::Error>> {
@@ -199,6 +184,9 @@ pub async fn handle_cluster_test_clinet() -> Result<(), Box<dyn std::error::Erro
 mod tests {
     use std::{
         fs::remove_file,
+        hash::Hash,
+        io::Error,
+        net::SocketAddrV4,
         path::Path,
         sync::Condvar,
         thread::{self, sleep},
@@ -211,20 +199,50 @@ mod tests {
 
     use super::*;
 
-    fn new_harness(number_of_server: u16) {
-        let mut servers: Vec<MyRaftServer> = vec![];
-
+    async fn new_harness(number_of_server: u16) -> Result<(), Error> {
         let (tx, rx) = watch::channel(false);
 
-        for i in 0..number_of_server {
+        let mut server_id_to_ip_address: HashMap<u16, SocketAddr> = HashMap::new();
+        for server_id in 0..number_of_server {
+            let port = 9000 + server_id;
+            server_id_to_ip_address.insert(
+                server_id,
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port)),
+            );
+        }
+
+        let mut server_id_to_consensus_module: HashMap<u16, Arc<Mutex<ConsensusModule>>> =
+            HashMap::new();
+
+        for server_id in 0..number_of_server {
             let mut peer_ids: Vec<NodeId> = vec![];
             for peer_id in 0..number_of_server {
-                if i != peer_id {
+                if server_id != peer_id {
                     peer_ids.push(peer_id as i32);
                 }
             }
-            let server = MyRaftServer::new(i as i32, peer_ids, rx.clone());
-            servers.push(server);
+
+            let rx_clone = rx.clone();
+
+            let server_address = server_id_to_ip_address.get(&server_id).unwrap();
+            let listener = tokio::net::TcpListener::bind(server_address.clone()).await?; // ← ここを通過したら起動済み
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+            let consensus_module = ConsensusModule::new(server_id as i32, peer_ids, rx_clone);
+            server_id_to_consensus_module.insert(server_id, consensus_module.clone());
+            tokio::spawn(async move {
+                let raft_service = RaftService { consensus_module };
+
+                if let Err(e) = Server::builder()
+                    .add_service(RaftServer::new(raft_service))
+                    .serve_with_incoming(incoming)
+                    .await
+                {
+                    eprintln!("server error: {e}");
+                }
+            });
         }
+
+        return Ok(());
     }
 }
