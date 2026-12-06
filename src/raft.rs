@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -12,7 +13,14 @@ use tokio::{
     time::sleep,
 };
 
-use crate::cluster::raft::{raft_client::RaftClient, AppendEntriesRequest, RequestVoteRequest};
+use crate::cluster::{
+    raft::{raft_client::RaftClient, AppendEntriesRequest, RequestVoteRequest},
+    NodeId, RaftNode,
+};
+use tonic::{
+    transport::{Channel, Endpoint, Server},
+    Request, Response, Status,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum ConsensusModuleState {
@@ -37,6 +45,7 @@ pub struct ConsensusModule {
     log: Vec<LogEntry>,
     pub state: ConsensusModuleState,
     pub election_reset_event: DateTime<Utc>,
+    pub raft_node: RaftNode,
 }
 
 impl ConsensusModule {
@@ -44,6 +53,7 @@ impl ConsensusModule {
         id: i32,
         peer_ids: Vec<i32>,
         mut ready: Receiver<bool>,
+        peer_clients: RaftNode,
     ) -> Arc<Mutex<ConsensusModule>> {
         let consensus_module = Arc::new(Mutex::new(ConsensusModule {
             id: id,
@@ -53,13 +63,13 @@ impl ConsensusModule {
             log: vec![],
             election_reset_event: Utc::now(),
             state: ConsensusModuleState::Follower,
+            raft_node: peer_clients,
         }));
 
         let consensus_module_clone = Arc::clone(&consensus_module);
 
         tokio::spawn(async move {
-            ready.changed().await;
-
+            ready.wait_for(|ready| *ready).await.unwrap();
             {
                 let mut consensus_module = consensus_module_clone.lock().await;
                 consensus_module.election_reset_event = Utc::now();
@@ -69,6 +79,14 @@ impl ConsensusModule {
         });
 
         return consensus_module;
+    }
+
+    pub fn report(&self) -> (i32, u32, bool) {
+        return (
+            self.id,
+            self.current_term,
+            self.state == ConsensusModuleState::Leader,
+        );
     }
 }
 
@@ -124,7 +142,7 @@ async fn leader_send_heatbeats(consensus_module: Arc<Mutex<ConsensusModule>>) {
         tokio::spawn(async move {
             let mut consensus_module_value_2 = consensus_module_clone.lock().await;
 
-            let client = consensus_module_value_2.peers.client(peer_id);
+            let client = consensus_module_value_2.raft_node.client(peer_id);
 
             let mut client = if let Some(client) = client {
                 client
